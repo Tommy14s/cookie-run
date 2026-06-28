@@ -90,26 +90,50 @@ run_automation_studio.bat
 - ถ้ากดเร็วไปให้เพิ่ม `Start Delay`; ถ้ากดช้าไปให้ลด `Start Delay`
 - `Poll` คือความถี่ตรวจภาพ ready ยิ่งต่ำยิ่งตรวจถี่ เช่น `0.05-0.10`
 - `Start Offset` ใช้ชดเชยกรณีตรวจเจอ ready ช้า เช่นใส่ `0.15-0.30` เพื่อให้ timeline catch up หลังตรวจเจอ
-- ถ้าหลัง `Target Button` แล้วเริ่มเล่นช้า ให้ตั้ง `Start Delay = 0`, `Poll = 0.05`, แล้วค่อยเพิ่ม `Start Offset` ทีละ `0.05`
+- ถ้าหลัง `Select Target` แล้วเริ่มเล่นช้า ให้ตั้ง `Start Delay = 0`, `Poll = 0.05`, แล้วค่อยเพิ่ม `Start Offset` ทีละ `0.05`
 
-## Lobby Flow
+## Lobby / Open Shop Flow
 
 - ใช้กรณีเริ่มจากหน้า lobby แล้วต้องกดสุ่มของ/กดเข้าเล่นก่อนเริ่ม loop
 - แคปภาพที่บอกว่าอยู่หน้า lobby แล้วเลือกใน `Lobby Image`
-- เปิด `Enable` ในส่วน `Lobby Flow`
-- กด `Start Lobby Rec` แล้วคลิก/กดค้างใน lobby ตามลำดับที่ต้องการ
-- กด `Stop Lobby Rec` เพื่อบันทึกเป็น `lobby_actions.json`
-- กด `Run Lobby Now` เพื่อทดสอบชุด lobby actions
+- เปิด `Enable` ในส่วน `Lobby / Open Shop`
+- กด `Record Open Shop` แล้วคลิก/กดค้างใน lobby ตามลำดับที่ต้องการ
+- กด `Stop Open Shop Rec` เพื่อบันทึกเป็น `lobby_actions.json`
+- กด `Test Open Shop` เพื่อทดสอบชุด open shop actions
 - ตอนกด `Run Loop` ถ้าเห็นภาพ lobby โปรแกรมจะรัน lobby actions ก่อน แล้วค่อยไป `Ready Sync` และเริ่ม loop หลัก
 
-## Item Gate
+## Shop Item Gate
 
 - ใช้รอจนกว่าจะสุ่มได้ของที่ต้องการก่อนกดเข้าเล่น
-- แคปภาพไอเท็มที่ต้องการ แล้วเลือกใน `Target Image`
-- เปิด `Enable` ในส่วน `Item Gate`
-- กด `Record Reroll` แล้วกดชุดปุ่มสำหรับสุ่มใหม่ จากนั้นกด `Stop Item Rec`
-- กด `Record Start` แล้วกดชุดปุ่มสำหรับเริ่มเล่น จากนั้นกด `Stop Item Rec`
-- ถ้าหลังเจอไอเท็มต้องกดปุ่มเดียวเพื่อเข้าเกม ให้กด `Record Target Button` แล้วคลิกปุ่มนั้น
-- กด `Run Gate Now` เพื่อทดสอบ
+- แคปภาพไอเท็มที่ต้องการ แล้วเลือกใน `Target Item`
+- เปิด `Enable` ในส่วน `Shop Item Gate`
+- กด `Record Search/Reroll` แล้วกดชุดปุ่มสำหรับสุ่มใหม่ จากนั้นกด `Stop Item Rec`
+- กด `Record Select Target` แล้วคลิกช่องไอเท็มที่ต้องเลือกหลังเจอ target
+- กด `Record After Found` แล้วกดปุ่มหลังเลือกไอเท็ม เช่น `Multi`, `Buy`, `Play` จากนั้นกด `Stop Item Rec`
+- กด `Test Item Flow` เพื่อทดสอบ
 - ตอน `Run Loop` โปรแกรมจะตรวจ `Target Image`; ถ้ายังไม่เจอจะกด reroll ซ้ำจนเจอ แล้วค่อยกด start และไป `Ready Sync`
 - `Max Attempts = 0` คือพยายามไปเรื่อย ๆ จนกว่าจะเจอหรือกด Stop
+
+## Gemini Card Detect
+
+ใช้แก้ popup การ์ดอัตโนมัติด้วย Gemini โดยให้ AI อ่านคำสั่งด้านบน เช่น `sliding` หรือ `jumping` แล้วเลือกการ์ดที่ตรงท่าทางนั้นในภาพปัจจุบัน
+
+1. ติดตั้ง dependency:
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+2. ใส่ API key ในไฟล์ `.env`:
+
+```text
+GEMINI_API_KEY=YOUR_API_KEY
+```
+
+3. ปิดแล้วเปิดโปรแกรมใหม่ เพื่อให้โปรแกรมโหลดค่า `.env`
+4. เปิดหน้าจอ popup แล้วกด `Detect Now` เพื่อทดสอบ
+5. ถ้าต้องการให้ Gemini แก้จนกว่าหน้า popup จะหายไป ให้กด `Solve Until Gone`
+6. ถ้าทดสอบผ่าน ให้เปิด `Enable` เพื่อให้ Run Loop รอจนตรวจเจอหน้า card แล้วค่อยเริ่มทำงาน โดย Gemini จะไม่คลิกการ์ดเอง
+7. เปิด `Wait Each Loop` ถ้าต้องการให้รอหน้า card ใหม่ก่อนเริ่มทุก loop
+
+ค่า `Cooldown` ใช้กันไม่ให้ยิง API ถี่เกินไป ส่วน `Min Confidence` คือคะแนนขั้นต่ำก่อนถือว่าตรวจเจอจริง ถ้า Gemini ไม่เห็น popup จะไม่ทำอะไร

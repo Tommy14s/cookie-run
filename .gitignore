@@ -1,5 +1,7 @@
 __pycache__/
 *.pyc
+.env
+.env.local
 actions.json
 lobby_actions.json
 item_reroll_actions.json

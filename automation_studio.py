@@ -1,8 +1,11 @@
+import base64
 import io
 import json
 import math
+import os
 import queue
 import random
+import re
 import subprocess
 import threading
 import time
@@ -27,6 +30,11 @@ try:
     from pynput import mouse
 except ImportError:  # pragma: no cover
     mouse = None
+
+try:
+    from google import genai
+except ImportError:  # pragma: no cover
+    genai = None
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -83,6 +91,14 @@ DEFAULT_CONFIG = {
         "max_attempts": 20,
         "wait_after_reroll_seconds": 0.8,
     },
+    "gemini_solver": {
+        "enabled": False,
+        "api_key": "",
+        "model": "gemini-3.5-flash",
+        "check_before_each_action": True,
+        "cooldown_seconds": 2.0,
+        "min_confidence": 0.65,
+    },
     "runner": {
         "loop_count": 0,
         "default_delay": 0.25,
@@ -132,6 +148,23 @@ def load_json(path, default):
 
 def save_json(path, data):
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def load_env_file(path):
+    if not path.exists():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+load_env_file(APP_DIR / ".env")
 
 
 class AdbClient:
@@ -202,8 +235,8 @@ class AutomationStudio(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("LDPlayer Automation Studio")
-        self.geometry("1120x740")
-        self.minsize(1000, 640)
+        self.geometry("1160x820")
+        self.minsize(1040, 700)
 
         self.config_data = load_json(CONFIG_PATH, DEFAULT_CONFIG)
         self.actions = self.load_actions()
@@ -244,7 +277,7 @@ class AutomationStudio(tk.Tk):
         self.lobby_template = tk.StringVar(value=self.config_data["lobby"]["template_path"])
         self.lobby_threshold = tk.DoubleVar(value=self.config_data["lobby"]["threshold"])
         self.lobby_each_loop = tk.BooleanVar(value=self.config_data["lobby"]["run_before_each_loop"])
-        self.lobby_count = tk.StringVar(value=f"Lobby actions: {len(self.lobby_actions)}")
+        self.lobby_count = tk.StringVar(value=f"Open shop actions: {len(self.lobby_actions)}")
         self.item_enabled = tk.BooleanVar(value=self.config_data["item_gate"]["enabled"])
         self.item_template = tk.StringVar(value=self.config_data["item_gate"]["template_path"])
         self.item_threshold = tk.DoubleVar(value=self.config_data["item_gate"]["threshold"])
@@ -252,8 +285,18 @@ class AutomationStudio(tk.Tk):
         self.item_target_button_y = tk.IntVar(value=self.config_data["item_gate"]["target_button_y"])
         self.item_max_attempts = tk.IntVar(value=self.config_data["item_gate"]["max_attempts"])
         self.item_wait_after_reroll = tk.DoubleVar(value=self.config_data["item_gate"]["wait_after_reroll_seconds"])
-        self.item_count = tk.StringVar(value=f"Reroll: {len(self.item_reroll_actions)}  Start: {len(self.item_start_actions)}")
-        self.item_target_button_display = tk.StringVar(value=f"Target Button: {self.item_target_button_x.get()}, {self.item_target_button_y.get()}")
+        self.item_count = tk.StringVar(value=f"Search: {len(self.item_reroll_actions)}  After found: {len(self.item_start_actions)}")
+        self.item_target_button_display = tk.StringVar(value=f"Select target: {self.item_target_button_x.get()}, {self.item_target_button_y.get()}")
+        self.gemini_enabled = tk.BooleanVar(value=self.config_data["gemini_solver"]["enabled"])
+        self.gemini_api_key = tk.StringVar(value=os.environ.get("GEMINI_API_KEY", "").strip())
+        self.gemini_model = tk.StringVar(value=self.config_data["gemini_solver"]["model"])
+        self.gemini_check_each_action = tk.BooleanVar(value=self.config_data["gemini_solver"]["check_before_each_action"])
+        self.gemini_cooldown = tk.DoubleVar(value=self.config_data["gemini_solver"]["cooldown_seconds"])
+        self.gemini_min_confidence = tk.DoubleVar(value=self.config_data["gemini_solver"]["min_confidence"])
+        self.gemini_last_checked_at = 0.0
+        self.gemini_last_result_message = ""
+        self.gemini_client = None
+        self.gemini_client_key = ""
         self.status = tk.StringVar(value="Ready")
         self.quick_x = tk.StringVar(value="")
         self.quick_y = tk.StringVar(value="")
@@ -334,7 +377,7 @@ class AutomationStudio(tk.Tk):
         root = ttk.Frame(self, padding=12)
         root.pack(fill=tk.BOTH, expand=True)
 
-        connect = ttk.LabelFrame(root, text="1. Connect")
+        connect = ttk.LabelFrame(root, text="1. Device")
         connect.pack(fill=tk.X)
         ttk.Label(connect, text="ADB").grid(row=0, column=0, sticky="w", padx=8, pady=6)
         ttk.Entry(connect, textvariable=self.adb_path).grid(row=0, column=1, sticky="ew", padx=8, pady=6)
@@ -347,7 +390,7 @@ class AutomationStudio(tk.Tk):
         ttk.Button(connect, text="Test Center Tap", command=self.test_tap_center).grid(row=1, column=3, padx=6, pady=6)
         connect.columnconfigure(1, weight=1)
 
-        record = ttk.LabelFrame(root, text="2. Record Actions")
+        record = ttk.LabelFrame(root, text="2. Main Run Actions")
         record.pack(fill=tk.X, pady=(10, 0))
         self.start_record_button = ttk.Button(record, text="Start Record", command=self.start_recording)
         self.start_record_button.grid(row=0, column=0, padx=8, pady=8)
@@ -364,60 +407,63 @@ class AutomationStudio(tk.Tk):
         ttk.Button(record, text="Reset Recorded", command=self.reset_recorded_actions).grid(row=0, column=10, padx=6, pady=8)
         ttk.Button(record, text="Fix Right Slides", command=self.fix_right_slides).grid(row=0, column=11, padx=6, pady=8)
 
-        run = ttk.LabelFrame(root, text="3. Run Loop")
-        run.pack(fill=tk.X, pady=(10, 0))
-        ttk.Label(run, text="Loops").grid(row=0, column=0, padx=8, pady=8)
-        ttk.Entry(run, textvariable=self.loop_count, width=8).grid(row=0, column=1, padx=6, pady=8)
-        ttk.Button(run, text="Run Loop", command=self.start_runner).grid(row=0, column=2, padx=(18, 6), pady=8)
-        ttk.Button(run, text="Stop Run", command=self.stop_runner).grid(row=0, column=3, padx=6, pady=8)
-        ttk.Checkbutton(run, text="Delay Spike", variable=self.delay_spike_enabled).grid(row=0, column=4, padx=(18, 6), pady=8)
-        ttk.Label(run, text="Chance").grid(row=0, column=5, padx=(8, 4), pady=8)
-        ttk.Entry(run, textvariable=self.delay_spike_chance, width=8).grid(row=0, column=6, padx=4, pady=8)
-        ttk.Label(run, text="Extra Min/Max").grid(row=0, column=7, padx=(8, 4), pady=8)
-        ttk.Entry(run, textvariable=self.delay_spike_min, width=8).grid(row=0, column=8, padx=4, pady=8)
-        ttk.Entry(run, textvariable=self.delay_spike_max, width=8).grid(row=0, column=9, padx=4, pady=8)
-
-        lobby = ttk.LabelFrame(root, text="4. Lobby Flow")
+        lobby = ttk.LabelFrame(root, text="3. Lobby / Open Shop")
         lobby.pack(fill=tk.X, pady=(10, 0))
         ttk.Checkbutton(lobby, text="Enable", variable=self.lobby_enabled).grid(row=0, column=0, padx=8, pady=8)
         ttk.Label(lobby, text="Lobby Image").grid(row=0, column=1, padx=8, pady=8)
         ttk.Entry(lobby, textvariable=self.lobby_template).grid(row=0, column=2, sticky="ew", padx=8, pady=8)
         ttk.Button(lobby, text="Browse", command=self.browse_lobby_template).grid(row=0, column=3, padx=6, pady=8)
         ttk.Button(lobby, text="Test Lobby", command=self.test_lobby_template).grid(row=0, column=4, padx=6, pady=8)
-        ttk.Button(lobby, text="Start Lobby Rec", command=self.start_lobby_recording).grid(row=0, column=5, padx=6, pady=8)
-        self.stop_lobby_button = ttk.Button(lobby, text="Stop Lobby Rec", command=self.stop_lobby_recording, state=tk.DISABLED)
+        ttk.Button(lobby, text="Record Open Shop", command=self.start_lobby_recording).grid(row=0, column=5, padx=6, pady=8)
+        self.stop_lobby_button = ttk.Button(lobby, text="Stop Open Shop Rec", command=self.stop_lobby_recording, state=tk.DISABLED)
         self.stop_lobby_button.grid(row=0, column=6, padx=6, pady=8)
-        ttk.Button(lobby, text="Run Lobby Now", command=self.run_lobby_actions_now).grid(row=0, column=7, padx=6, pady=8)
-        ttk.Button(lobby, text="Clear Lobby", command=self.clear_lobby_actions).grid(row=0, column=8, padx=6, pady=8)
+        ttk.Button(lobby, text="Test Open Shop", command=self.run_lobby_actions_now).grid(row=0, column=7, padx=6, pady=8)
+        ttk.Button(lobby, text="Clear", command=self.clear_lobby_actions).grid(row=0, column=8, padx=6, pady=8)
         ttk.Label(lobby, textvariable=self.lobby_count).grid(row=0, column=9, padx=6, pady=8)
         ttk.Label(lobby, text="Match").grid(row=1, column=0, padx=(8, 4), pady=4)
         ttk.Entry(lobby, textvariable=self.lobby_threshold, width=8).grid(row=1, column=1, padx=4, pady=4)
-        ttk.Checkbutton(lobby, text="Check Each Loop", variable=self.lobby_each_loop).grid(row=1, column=2, padx=8, pady=4)
+        ttk.Checkbutton(lobby, text="Run Each Loop", variable=self.lobby_each_loop).grid(row=1, column=2, padx=8, pady=4)
         lobby.columnconfigure(2, weight=1)
 
-        item_gate = ttk.LabelFrame(root, text="5. Item Gate")
+        item_gate = ttk.LabelFrame(root, text="4. Shop Item Gate")
         item_gate.pack(fill=tk.X, pady=(10, 0))
         ttk.Checkbutton(item_gate, text="Enable", variable=self.item_enabled).grid(row=0, column=0, padx=8, pady=8)
-        ttk.Label(item_gate, text="Target Image").grid(row=0, column=1, padx=8, pady=8)
+        ttk.Label(item_gate, text="Target Item").grid(row=0, column=1, padx=8, pady=8)
         ttk.Entry(item_gate, textvariable=self.item_template).grid(row=0, column=2, sticky="ew", padx=8, pady=8)
         ttk.Button(item_gate, text="Browse", command=self.browse_item_template).grid(row=0, column=3, padx=6, pady=8)
         ttk.Button(item_gate, text="Test Target", command=self.test_item_template).grid(row=0, column=4, padx=6, pady=8)
-        ttk.Button(item_gate, text="Record Reroll", command=lambda: self.start_item_recording("reroll")).grid(row=0, column=5, padx=6, pady=8)
-        ttk.Button(item_gate, text="Record Start", command=lambda: self.start_item_recording("start")).grid(row=0, column=6, padx=6, pady=8)
+        ttk.Button(item_gate, text="Record Search/Reroll", command=lambda: self.start_item_recording("reroll")).grid(row=0, column=5, padx=6, pady=8)
+        ttk.Button(item_gate, text="Record After Found", command=lambda: self.start_item_recording("start")).grid(row=0, column=6, padx=6, pady=8)
         self.stop_item_button = ttk.Button(item_gate, text="Stop Item Rec", command=self.stop_item_recording, state=tk.DISABLED)
         self.stop_item_button.grid(row=0, column=7, padx=6, pady=8)
-        ttk.Button(item_gate, text="Run Gate Now", command=self.run_item_gate_now).grid(row=0, column=8, padx=6, pady=8)
-        ttk.Button(item_gate, text="Clear Gate", command=self.clear_item_actions).grid(row=0, column=9, padx=6, pady=8)
+        ttk.Button(item_gate, text="Test Item Flow", command=self.run_item_gate_now).grid(row=0, column=8, padx=6, pady=8)
+        ttk.Button(item_gate, text="Clear", command=self.clear_item_actions).grid(row=0, column=9, padx=6, pady=8)
         ttk.Label(item_gate, textvariable=self.item_count).grid(row=0, column=10, padx=6, pady=8)
-        ttk.Button(item_gate, text="Record Target Button", command=self.record_item_target_button).grid(row=1, column=6, padx=6, pady=4)
+        ttk.Button(item_gate, text="Record Select Target", command=self.record_item_target_button).grid(row=1, column=6, padx=6, pady=4)
         ttk.Label(item_gate, textvariable=self.item_target_button_display).grid(row=1, column=7, columnspan=3, padx=6, pady=4, sticky="w")
         ttk.Label(item_gate, text="Match").grid(row=1, column=0, padx=(8, 4), pady=4)
         ttk.Entry(item_gate, textvariable=self.item_threshold, width=8).grid(row=1, column=1, padx=4, pady=4)
         ttk.Label(item_gate, text="Max Attempts").grid(row=1, column=2, padx=(8, 4), pady=4)
         ttk.Entry(item_gate, textvariable=self.item_max_attempts, width=8).grid(row=1, column=3, padx=4, pady=4)
-        ttk.Label(item_gate, text="Wait After Reroll").grid(row=1, column=4, padx=(8, 4), pady=4)
+        ttk.Label(item_gate, text="Wait After Search").grid(row=1, column=4, padx=(8, 4), pady=4)
         ttk.Entry(item_gate, textvariable=self.item_wait_after_reroll, width=8).grid(row=1, column=5, padx=4, pady=4)
         item_gate.columnconfigure(2, weight=1)
+
+        gemini = ttk.LabelFrame(root, text="5. Card Screen Wait")
+        gemini.pack(fill=tk.X, pady=(10, 0))
+        ttk.Checkbutton(gemini, text="Enable", variable=self.gemini_enabled).grid(row=0, column=0, padx=8, pady=8)
+        ttk.Label(gemini, text="API Key (.env)").grid(row=0, column=1, padx=(8, 4), pady=8)
+        ttk.Entry(gemini, textvariable=self.gemini_api_key, show="*", width=28).grid(row=0, column=2, sticky="ew", padx=4, pady=8)
+        ttk.Label(gemini, text="Model").grid(row=0, column=3, padx=(8, 4), pady=8)
+        ttk.Entry(gemini, textvariable=self.gemini_model, width=18).grid(row=0, column=4, padx=4, pady=8)
+        ttk.Button(gemini, text="Detect Now", command=self.solve_jump_card_now).grid(row=0, column=5, padx=6, pady=8)
+        ttk.Button(gemini, text="Solve Until Gone", command=self.solve_until_card_screen_gone_now).grid(row=0, column=6, padx=6, pady=8)
+        ttk.Checkbutton(gemini, text="Wait Each Loop", variable=self.gemini_check_each_action).grid(row=0, column=7, padx=8, pady=8)
+        ttk.Label(gemini, text="Cooldown").grid(row=1, column=0, padx=(8, 4), pady=4)
+        ttk.Entry(gemini, textvariable=self.gemini_cooldown, width=8).grid(row=1, column=1, padx=4, pady=4)
+        ttk.Label(gemini, text="Min Confidence").grid(row=1, column=2, padx=(8, 4), pady=4)
+        ttk.Entry(gemini, textvariable=self.gemini_min_confidence, width=8).grid(row=1, column=3, padx=4, pady=4)
+        gemini.columnconfigure(2, weight=1)
 
         sync = ttk.LabelFrame(root, text="6. Ready Sync")
         sync.pack(fill=tk.X, pady=(10, 0))
@@ -450,6 +496,19 @@ class AutomationStudio(tk.Tk):
         ttk.Label(popup, text="Match").grid(row=0, column=6, padx=(8, 4), pady=8)
         ttk.Entry(popup, textvariable=self.popup_threshold, width=8).grid(row=0, column=7, padx=4, pady=8)
         popup.columnconfigure(2, weight=1)
+
+        run = ttk.LabelFrame(root, text="8. Run")
+        run.pack(fill=tk.X, pady=(10, 0))
+        ttk.Label(run, text="Loops").grid(row=0, column=0, padx=8, pady=8)
+        ttk.Entry(run, textvariable=self.loop_count, width=8).grid(row=0, column=1, padx=6, pady=8)
+        ttk.Button(run, text="Run Loop", command=self.start_runner).grid(row=0, column=2, padx=(18, 6), pady=8)
+        ttk.Button(run, text="Stop Run", command=self.stop_runner).grid(row=0, column=3, padx=6, pady=8)
+        ttk.Checkbutton(run, text="Delay Spike", variable=self.delay_spike_enabled).grid(row=0, column=4, padx=(18, 6), pady=8)
+        ttk.Label(run, text="Chance").grid(row=0, column=5, padx=(8, 4), pady=8)
+        ttk.Entry(run, textvariable=self.delay_spike_chance, width=8).grid(row=0, column=6, padx=4, pady=8)
+        ttk.Label(run, text="Extra Min/Max").grid(row=0, column=7, padx=(8, 4), pady=8)
+        ttk.Entry(run, textvariable=self.delay_spike_min, width=8).grid(row=0, column=8, padx=4, pady=8)
+        ttk.Entry(run, textvariable=self.delay_spike_max, width=8).grid(row=0, column=9, padx=4, pady=8)
 
         table_frame = ttk.Frame(root)
         table_frame.pack(fill=tk.BOTH, expand=True, pady=(10, 0))
@@ -591,6 +650,400 @@ class AutomationStudio(tk.Tk):
             messagebox.showinfo("Ready Image", f"Found ready image at {x}, {y}\nMatch: {score:.2f}")
         else:
             messagebox.showinfo("Ready Image", "Ready image was not found on the current screen.")
+
+    def gemini_prompt(self):
+        return (
+            "You are solving the Cookie Run mini-game shown in a screenshot. "
+            "You MUST read the large instruction text at the top of the screen before looking for the answer. "
+            "The instruction text looks like 'Surprise! Find the sliding card!' or 'Surprise! Find the jumping card!'. "
+            "Copy the important action word from that text into the JSON instruction field, for example 'sliding' or 'jumping'. "
+            "Then inspect the visible cards and select the card whose character pose matches that top instruction. "
+            "If the top text says sliding, choose a character that is sliding, lying down, falling sideways, or stretched horizontally on the ground. "
+            "If the top text says jumping, choose a character that is jumping, floating, airborne, or posed off the ground. "
+            "If the top text uses another action word, choose the visible card whose character pose best matches that action word. "
+            "This mini-game can have multiple rounds on the same popup. After a correct click, some cards may disappear or change. "
+            "For the CURRENT screenshot only, inspect all visible card slots and select every visible card that matches the TOP instruction. "
+            "If all six cards are visible and exactly two cards are different from the other four AND those two cards match the top instruction, return both cards. "
+            "If only one target card is visible, return exactly one card. Do not invent a second card. "
+            "Do not solve by finding odd cards unless those odd cards also match the top instruction. "
+            "After a card has been clicked, fewer target cards may remain; in that case return only the remaining target card or cards visible now. "
+            "Ignore empty slots, blank spaces, the tries counter, highlights, borders, price, background, and card position. "
+            "Choose only by the character pose inside each visible card. "
+            "Card numbers are top-left=1, top-middle=2, top-right=3, bottom-left=4, bottom-middle=5, bottom-right=6. "
+            "Return only JSON with these keys: "
+            "present boolean, instruction string, cards array, confidence number 0-1, reason short string. "
+            "The cards array must contain one or two card objects when target cards are visible. "
+            "Each card object must have card_number integer 1-6, row integer 1-2, column integer 1-3, "
+            "center_x integer 0-1000, center_y integer 0-1000. "
+            "If you cannot clearly identify any matching card, return present=true, cards=[], confidence=0. "
+            "If the card mini-game is not visible, return present=false, instruction='', cards=[], confidence=0."
+        )
+
+    def gemini_api_key_value(self):
+        return os.environ.get("GEMINI_API_KEY", "").strip() or self.gemini_api_key.get().strip()
+
+    def parse_gemini_json(self, text):
+        if not text:
+            raise RuntimeError("Gemini returned an empty response")
+        cleaned = text.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```(?:json)?", "", cleaned, flags=re.IGNORECASE).strip()
+            cleaned = re.sub(r"```$", "", cleaned).strip()
+        try:
+            return json.loads(cleaned)
+        except json.JSONDecodeError:
+            match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if not match:
+                raise
+            return json.loads(match.group(0))
+
+    def call_gemini_jump_card(self, screenshot_png):
+        if genai is None:
+            raise RuntimeError("Install google-genai first: python -m pip install -r requirements.txt")
+        api_key = self.gemini_api_key_value()
+        if not api_key:
+            raise RuntimeError("Set GEMINI_API_KEY in .env, then restart the app.")
+
+        model = self.gemini_model.get().strip() or "gemini-3.5-flash"
+        if self.gemini_client is None or self.gemini_client_key != api_key:
+            self.gemini_client = genai.Client(api_key=api_key)
+            self.gemini_client_key = api_key
+        image_data, mime_type = self.gemini_image_payload(screenshot_png)
+        image_b64 = base64.b64encode(image_data).decode("ascii")
+        response_format = {
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "present": {"type": "boolean"},
+                    "instruction": {"type": "string"},
+                    "cards": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "card_number": {"type": "integer"},
+                                "row": {"type": "integer"},
+                                "column": {"type": "integer"},
+                                "center_x": {"type": "integer"},
+                                "center_y": {"type": "integer"},
+                            },
+                            "required": ["card_number", "row", "column", "center_x", "center_y"],
+                        },
+                    },
+                    "confidence": {"type": "number"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["present", "instruction", "cards", "confidence"],
+            },
+        }
+
+        if hasattr(self.gemini_client, "interactions"):
+            interaction = self.gemini_client.interactions.create(
+                model=model,
+                input=[
+                    {"type": "text", "text": self.gemini_prompt()},
+                    {"type": "image", "data": image_b64, "mime_type": mime_type},
+                ],
+                response_format=response_format,
+            )
+            return self.parse_gemini_json(getattr(interaction, "output_text", ""))
+
+        raise RuntimeError("google-genai is too old. Upgrade it with: python -m pip install --upgrade google-genai")
+
+    def gemini_image_payload(self, screenshot_png):
+        if Image is None:
+            return screenshot_png, "image/png"
+        with Image.open(io.BytesIO(screenshot_png)) as img:
+            img = img.convert("RGB")
+            max_width = 1100
+            if img.width > max_width:
+                height = round(img.height * (max_width / img.width))
+                img = img.resize((max_width, height), Image.Resampling.LANCZOS)
+            buffer = io.BytesIO()
+            img.save(buffer, format="JPEG", quality=86, optimize=True)
+            return buffer.getvalue(), "image/jpeg"
+
+    def image_size_from_png(self, screenshot_png):
+        if Image is not None:
+            with Image.open(io.BytesIO(screenshot_png)) as img:
+                return img.size
+        return int.from_bytes(screenshot_png[16:20], "big"), int.from_bytes(screenshot_png[20:24], "big")
+
+    def fallback_card_center(self, card_number, width, height):
+        centers = {
+            1: (0.320, 0.450),
+            2: (0.500, 0.450),
+            3: (0.680, 0.450),
+            4: (0.320, 0.760),
+            5: (0.500, 0.760),
+            6: (0.680, 0.760),
+        }
+        ratio = centers.get(card_number)
+        if not ratio:
+            return None
+        return round(width * ratio[0]), round(height * ratio[1])
+
+    def cluster_positions(self, values, tolerance):
+        clusters = []
+        for value in sorted(values):
+            if not clusters or abs(value - clusters[-1][-1]) > tolerance:
+                clusters.append([value])
+            else:
+                clusters[-1].append(value)
+        return [round(sum(cluster) / len(cluster)) for cluster in clusters]
+
+    def detect_card_centers(self, screenshot_png):
+        if cv2 is None or np is None or Image is None:
+            return {}
+        with Image.open(io.BytesIO(screenshot_png)) as img:
+            screen = cv2.cvtColor(np.array(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+        hsv = cv2.cvtColor(screen, cv2.COLOR_BGR2HSV)
+        brown = cv2.inRange(hsv, np.array([0, 35, 35]), np.array([28, 255, 190]))
+        contours, _ = cv2.findContours(brown, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        boxes = []
+        height, width = screen.shape[:2]
+        for contour in contours:
+            x, y, w, h = cv2.boundingRect(contour)
+            area = w * h
+            if width * 0.08 <= w <= width * 0.32 and height * 0.16 <= h <= height * 0.42 and area >= width * height * 0.015:
+                if y > height * 0.15:
+                    boxes.append((x, y, w, h))
+        if not boxes:
+            return {}
+
+        likely_widths = [w for _, _, w, _ in boxes if w <= width * 0.22]
+        likely_heights = [h for _, _, _, h in boxes if h >= height * 0.24]
+        card_w = int(np.median(likely_widths or [w for _, _, w, _ in boxes]))
+        card_h = int(np.median(likely_heights or [h for _, _, _, h in boxes]))
+
+        lefts = self.cluster_positions([x for x, _, _, _ in boxes], max(24, round(width * 0.035)))
+        tops = self.cluster_positions([y for _, y, _, _ in boxes], max(24, round(height * 0.045)))
+        lefts = sorted(lefts)[:3]
+        tops = sorted(tops)[:2]
+
+        centers = {}
+        for x, y, _, _ in boxes:
+            col = min(range(len(lefts)), key=lambda idx: abs(lefts[idx] - x)) + 1 if lefts else 0
+            row = min(range(len(tops)), key=lambda idx: abs(tops[idx] - y)) + 1 if tops else 0
+            if 1 <= col <= 3 and 1 <= row <= 2:
+                card_number = (row - 1) * 3 + col
+                cx = max(0, min(width - 1, round(lefts[col - 1] + card_w / 2)))
+                cy = max(0, min(height - 1, round(tops[row - 1] + card_h / 2)))
+                centers[card_number] = (cx, cy)
+        return centers
+
+    def normalize_gemini_cards(self, result):
+        cards = result.get("cards")
+        if isinstance(cards, list):
+            normalized = []
+            seen = set()
+            for card in cards:
+                if not isinstance(card, dict):
+                    continue
+                card_number = int(card.get("card_number") or 0)
+                if card_number < 1 or card_number > 6 or card_number in seen:
+                    continue
+                seen.add(card_number)
+                normalized.append(card)
+            return normalized
+
+        card_number = int(result.get("card_number") or 0)
+        if 1 <= card_number <= 6:
+            return [result]
+        return []
+
+    def resolve_gemini_card_point(self, card, width, height, detected_centers=None):
+        card_number = int(card.get("card_number") or 0)
+        if detected_centers and card_number in detected_centers:
+            return detected_centers[card_number]
+        return self.fallback_card_center(card_number, width, height)
+
+    def validate_gemini_cards(self, result):
+        cards = self.normalize_gemini_cards(result)
+        confidence = float(result.get("confidence") or 0)
+        min_confidence = self.read_float(self.gemini_min_confidence, 0.45, 0, 1)
+        if confidence < min_confidence:
+            self.gemini_last_result_message = (
+                f"Gemini confidence is too low.\n"
+                f"Cards returned: {len(cards)}\n"
+                f"Confidence: {confidence:.2f} / required {min_confidence:.2f}"
+            )
+            self.log(f"Gemini found {len(cards)} card(s) but confidence {confidence:.2f} is below {min_confidence:.2f}")
+            return None
+        if len(cards) < 1:
+            selected = [f"#{int(card.get('card_number') or 0)}" for card in cards]
+            self.gemini_last_result_message = (
+                "Gemini did not return a usable target card.\n"
+                f"Returned: {', '.join(selected) if selected else 'none'}\n"
+                "No click was made."
+            )
+            self.log("Gemini returned no usable card")
+            return None
+        if len(cards) > 2:
+            selected = [f"#{int(card.get('card_number') or 0)}" for card in cards]
+            self.log(f"Gemini returned too many cards {', '.join(selected)}; using the first two for this round")
+            cards = cards[:2]
+        return cards
+
+    def report_gemini_solution(self, result):
+        cards = self.validate_gemini_cards(result)
+        if cards is None:
+            return False
+        confidence = float(result.get("confidence") or 0)
+        selected = [f"#{int(card.get('card_number') or 0)}" for card in cards]
+        instruction = str(result.get("instruction") or "").strip()
+        reason = str(result.get("reason") or "").strip()
+        suffix = f" ({reason})" if reason else ""
+        instruction_line = f"Instruction: {instruction}\n" if instruction else ""
+        self.gemini_last_result_message = f"{instruction_line}Detected cards {', '.join(selected)}\nConfidence: {confidence:.2f}{suffix}"
+        self.log(f"Gemini detected card screen; cards {', '.join(selected)}, confidence {confidence:.2f}{suffix}")
+        return True
+
+    def click_gemini_solution(self, result, screenshot_png):
+        cards = self.validate_gemini_cards(result)
+        if cards is None:
+            return False
+        confidence = float(result.get("confidence") or 0)
+
+        width, height = self.image_size_from_png(screenshot_png)
+        detected_centers = self.detect_card_centers(screenshot_png)
+        clicked = []
+        for card in cards:
+            card_number = int(card.get("card_number") or 0)
+            point = self.resolve_gemini_card_point(card, width, height, detected_centers)
+            if point is None:
+                self.log(f"Gemini did not return a usable center for card #{card_number}")
+                return False
+            tap_x, tap_y = point
+            self.adb.tap(tap_x, tap_y)
+            clicked.append(f"#{card_number} at {tap_x}, {tap_y}")
+            self.sleep_interruptible(0.08)
+
+        instruction = str(result.get("instruction") or "").strip()
+        reason = str(result.get("reason") or "").strip()
+        suffix = f" ({reason})" if reason else ""
+        instruction_line = f"Instruction: {instruction}\n" if instruction else ""
+        self.gemini_last_result_message = f"{instruction_line}Clicked {', '.join(clicked)}\nConfidence: {confidence:.2f}{suffix}"
+        self.log(f"Gemini solved and clicked {', '.join(clicked)}, confidence {confidence:.2f}{suffix}")
+        return True
+
+    def solve_jump_card_if_visible(self, manual=False, quiet=False, click=False):
+        if not manual and (not self.gemini_enabled.get() or not self.gemini_check_each_action.get()):
+            return False
+        now = time.perf_counter()
+        cooldown = self.read_float(self.gemini_cooldown, 2.0, 0)
+        if not manual and now - self.gemini_last_checked_at < cooldown:
+            return False
+        self.gemini_last_checked_at = now
+
+        screenshot_png = self.adb.screencap_png()
+        result = self.call_gemini_jump_card(screenshot_png)
+        if not bool(result.get("present")):
+            self.gemini_last_result_message = "Gemini did not detect the card puzzle on the current screen."
+            if not quiet:
+                self.log("Gemini: card puzzle not visible")
+            return False
+        if click:
+            return self.click_gemini_solution(result, screenshot_png)
+        return self.report_gemini_solution(result)
+
+    def wait_for_gemini_card_screen(self):
+        if not self.gemini_enabled.get():
+            return True
+        poll_interval = max(0.5, self.read_float(self.gemini_cooldown, 2.0, 0))
+        self.log("Waiting for Gemini card screen...")
+        while not self.stop_event.is_set():
+            try:
+                if self.solve_jump_card_if_visible(manual=True, quiet=True):
+                    self.log("Gemini card screen detected; starting actions")
+                    return True
+            except Exception as exc:
+                self.log(f"Gemini detect error: {exc}")
+                return False
+            self.sleep_interruptible(poll_interval)
+        return False
+
+    def solve_jump_card_now(self):
+        self.save_config()
+        self.status.set("Gemini detecting current screen...")
+
+        def worker():
+            try:
+                solved = self.solve_jump_card_if_visible(manual=True)
+                if not solved:
+                    self.event_queue.put(("info", ("Gemini Card Detect", "No card puzzle target was detected on the current screen.")))
+                else:
+                    self.event_queue.put(("info", ("Gemini Card Detect", self.gemini_last_result_message or "Gemini detected the card puzzle.")))
+            except Exception as exc:
+                self.event_queue.put(("error", ("Gemini Card Detect", str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def solve_and_click_jump_card_now(self):
+        self.save_config()
+        self.status.set("Gemini solving and clicking current screen...")
+
+        def worker():
+            try:
+                solved = self.solve_jump_card_if_visible(manual=True, click=True)
+                if not solved:
+                    self.event_queue.put(("info", ("Gemini Solve", "No card puzzle was clicked on the current screen.")))
+                else:
+                    self.event_queue.put(("info", ("Gemini Solve", self.gemini_last_result_message or "Gemini clicked the card puzzle.")))
+            except Exception as exc:
+                self.event_queue.put(("error", ("Gemini Solve", str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def solve_until_card_screen_gone(self):
+        max_rounds = 8
+        clicked_rounds = 0
+        messages = []
+        for round_index in range(1, max_rounds + 1):
+            if self.stop_event.is_set():
+                break
+            screenshot_png = self.adb.screencap_png()
+            result = self.call_gemini_jump_card(screenshot_png)
+            if not bool(result.get("present")):
+                message = f"Card screen is gone after {clicked_rounds} solved round(s)."
+                self.gemini_last_result_message = message
+                self.log(f"Gemini solve complete: {message}")
+                return True
+            if not self.click_gemini_solution(result, screenshot_png):
+                return False
+            clicked_rounds += 1
+            messages.append(self.gemini_last_result_message)
+            self.sleep_interruptible(0.4)
+
+        if clicked_rounds > 0:
+            message = f"Stopped after {clicked_rounds} solved round(s); card screen may still be visible."
+            self.gemini_last_result_message = message
+            self.log(message)
+            return False
+
+        self.gemini_last_result_message = "Gemini did not find a usable card to click."
+        return False
+
+    def solve_until_card_screen_gone_now(self):
+        self.save_config()
+        self.status.set("Gemini solving until card screen is gone...")
+
+        def worker():
+            try:
+                solved = self.solve_until_card_screen_gone()
+                title = "Gemini Solve Until Gone"
+                if solved:
+                    self.event_queue.put(("info", (title, self.gemini_last_result_message or "Card screen is gone.")))
+                else:
+                    self.event_queue.put(("info", (title, self.gemini_last_result_message or "Gemini stopped before the card screen disappeared.")))
+            except Exception as exc:
+                self.event_queue.put(("error", ("Gemini Solve Until Gone", str(exc))))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def refresh_devices(self):
         try:
@@ -790,7 +1243,7 @@ class AutomationStudio(tk.Tk):
         self.last_lobby_record_time = None
         self.pending_lobby_press = None
         self.stop_lobby_button.configure(state=tk.NORMAL)
-        self.status.set("Lobby recording: click/hold lobby buttons, then Stop Lobby Rec.")
+        self.status.set("Open shop recording: click/hold the buttons that open the shop, then Stop Open Shop Rec.")
 
         def on_click(x, y, button, pressed):
             if not self.is_lobby_recording:
@@ -802,7 +1255,7 @@ class AutomationStudio(tk.Tk):
                         return True
                     dx, dy = self.screen_to_device(x, y)
                     self.pending_lobby_press = {"x": dx, "y": dy, "started_at": now}
-                    self.status.set(f"Lobby press at {dx}, {dy}")
+                    self.status.set(f"Open shop press at {dx}, {dy}")
                     return True
 
                 if not self.pending_lobby_press:
@@ -823,8 +1276,8 @@ class AutomationStudio(tk.Tk):
                     )
                 )
                 self.last_lobby_record_time = press["started_at"]
-                self.lobby_count.set(f"Lobby actions: {len(self.lobby_actions)}")
-                self.log(f"Recorded lobby action #{len(self.lobby_actions)} at {press['x']}, {press['y']} hold {self.lobby_actions[-1].hold_ms}ms")
+                self.lobby_count.set(f"Open shop actions: {len(self.lobby_actions)}")
+                self.log(f"Recorded open shop action #{len(self.lobby_actions)} at {press['x']}, {press['y']} hold {self.lobby_actions[-1].hold_ms}ms")
             except Exception as exc:
                 self.log(str(exc))
             return True
@@ -845,7 +1298,7 @@ class AutomationStudio(tk.Tk):
         self.last_lobby_record_time = None
         self.stop_lobby_button.configure(state=tk.DISABLED)
         self.save_lobby_actions()
-        self.status.set(f"Stopped lobby recording. Saved {len(self.lobby_actions)} lobby action(s).")
+        self.status.set(f"Stopped open shop recording. Saved {len(self.lobby_actions)} action(s).")
 
     def start_item_recording(self, mode):
         if mouse is None:
@@ -870,7 +1323,8 @@ class AutomationStudio(tk.Tk):
         self.last_item_record_time = None
         self.pending_item_press = None
         self.stop_item_button.configure(state=tk.NORMAL)
-        self.status.set(f"Item recording {mode}: click/hold buttons, then Stop Item Rec.")
+        mode_label = "Search/Reroll" if mode == "reroll" else "After Found (Multi/Buy/Play)"
+        self.status.set(f"Item recording {mode_label}: click/hold buttons, then Stop Item Rec.")
 
         def on_click(x, y, button, pressed):
             if not self.is_item_recording:
@@ -882,7 +1336,7 @@ class AutomationStudio(tk.Tk):
                         return True
                     dx, dy = self.screen_to_device(x, y)
                     self.pending_item_press = {"x": dx, "y": dy, "started_at": now}
-                    self.status.set(f"Item {mode} press at {dx}, {dy}")
+                    self.status.set(f"Item {mode_label} press at {dx}, {dy}")
                     return True
 
                 if not self.pending_item_press:
@@ -903,8 +1357,8 @@ class AutomationStudio(tk.Tk):
                     )
                 )
                 self.last_item_record_time = press["started_at"]
-                self.item_count.set(f"Reroll: {len(self.item_reroll_actions)}  Start: {len(self.item_start_actions)}")
-                self.log(f"Recorded item {mode} action #{len(target_actions)} at {press['x']}, {press['y']} hold {target_actions[-1].hold_ms}ms")
+                self.item_count.set(f"Search: {len(self.item_reroll_actions)}  After found: {len(self.item_start_actions)}")
+                self.log(f"Recorded item {mode_label} action #{len(target_actions)} at {press['x']}, {press['y']} hold {target_actions[-1].hold_ms}ms")
             except Exception as exc:
                 self.log(str(exc))
             return True
@@ -938,9 +1392,9 @@ class AutomationStudio(tk.Tk):
                 self.config_data["calibration"]["screen_top"],
             )
         except Exception as exc:
-            messagebox.showinfo("Item Target Button", str(exc))
+            messagebox.showinfo("Select Target", str(exc))
             return
-        self.status.set("Item Gate: click the button to press after target item is found")
+        self.status.set("Item Gate: click the target item slot to select it after it is found")
 
         def on_click(x, y, button, pressed):
             if pressed:
@@ -948,7 +1402,7 @@ class AutomationStudio(tk.Tk):
                     dx, dy = self.screen_to_device(x, y)
                     self.item_target_button_x.set(dx)
                     self.item_target_button_y.set(dy)
-                    self.item_target_button_display.set(f"Target Button: {dx}, {dy}")
+                    self.item_target_button_display.set(f"Select target: {dx}, {dy}")
                     self.save_config()
                     self.log(f"Item target button set to {dx}, {dy}")
                 except Exception as exc:
@@ -1310,27 +1764,27 @@ class AutomationStudio(tk.Tk):
 
     def save_lobby_actions(self):
         save_json(LOBBY_ACTIONS_PATH, [asdict(action) for action in self.lobby_actions])
-        self.lobby_count.set(f"Lobby actions: {len(self.lobby_actions)}")
+        self.lobby_count.set(f"Open shop actions: {len(self.lobby_actions)}")
         self.save_config()
 
     def save_item_actions(self):
         save_json(ITEM_REROLL_ACTIONS_PATH, [asdict(action) for action in self.item_reroll_actions])
         save_json(ITEM_START_ACTIONS_PATH, [asdict(action) for action in self.item_start_actions])
-        self.item_count.set(f"Reroll: {len(self.item_reroll_actions)}  Start: {len(self.item_start_actions)}")
+        self.item_count.set(f"Search: {len(self.item_reroll_actions)}  After found: {len(self.item_start_actions)}")
         self.save_config()
 
     def clear_lobby_actions(self):
-        if not messagebox.askyesno("Clear Lobby", "Delete all lobby actions?"):
+        if not messagebox.askyesno("Clear Open Shop", "Delete all open shop actions?"):
             return
         if self.is_lobby_recording:
             self.stop_lobby_recording()
         self.lobby_actions.clear()
         save_json(LOBBY_ACTIONS_PATH, [])
-        self.lobby_count.set("Lobby actions: 0")
-        self.status.set("Lobby actions cleared.")
+        self.lobby_count.set("Open shop actions: 0")
+        self.status.set("Open shop actions cleared.")
 
     def clear_item_actions(self):
-        if not messagebox.askyesno("Clear Item Gate", "Delete reroll and start actions?"):
+        if not messagebox.askyesno("Clear Item Gate", "Delete Search/Reroll and After Found actions?"):
             return
         if self.is_item_recording:
             self.stop_item_recording()
@@ -1338,12 +1792,12 @@ class AutomationStudio(tk.Tk):
         self.item_start_actions.clear()
         save_json(ITEM_REROLL_ACTIONS_PATH, [])
         save_json(ITEM_START_ACTIONS_PATH, [])
-        self.item_count.set("Reroll: 0  Start: 0")
+        self.item_count.set("Search: 0  After found: 0")
         self.status.set("Item gate actions cleared.")
 
     def run_lobby_actions_now(self):
         if not self.lobby_actions:
-            messagebox.showinfo("Lobby", "No lobby actions recorded yet.")
+            messagebox.showinfo("Open Shop", "No open shop actions recorded yet.")
             return
         self.stop_event.clear()
         threading.Thread(target=self.run_lobby_actions, daemon=True).start()
@@ -1417,7 +1871,13 @@ class AutomationStudio(tk.Tk):
         self.config_data["item_gate"]["target_button_y"] = self.read_int(self.item_target_button_y, 0, 0)
         self.config_data["item_gate"]["max_attempts"] = self.read_int(self.item_max_attempts, 20, 0)
         self.config_data["item_gate"]["wait_after_reroll_seconds"] = self.read_float(self.item_wait_after_reroll, 0.8, 0)
-        self.item_target_button_display.set(f"Target Button: {self.item_target_button_x.get()}, {self.item_target_button_y.get()}")
+        self.config_data["gemini_solver"]["enabled"] = bool(self.gemini_enabled.get())
+        self.config_data["gemini_solver"]["api_key"] = ""
+        self.config_data["gemini_solver"]["model"] = self.gemini_model.get().strip() or "gemini-3.5-flash"
+        self.config_data["gemini_solver"]["check_before_each_action"] = bool(self.gemini_check_each_action.get())
+        self.config_data["gemini_solver"]["cooldown_seconds"] = self.read_float(self.gemini_cooldown, 2.0, 0)
+        self.config_data["gemini_solver"]["min_confidence"] = self.read_float(self.gemini_min_confidence, 0.45, 0, 1)
+        self.item_target_button_display.set(f"Select target: {self.item_target_button_x.get()}, {self.item_target_button_y.get()}")
         self.popup_close_display.set(f"Close: {self.popup_close_x.get()}, {self.popup_close_y.get()}")
         save_json(CONFIG_PATH, self.config_data)
 
@@ -1532,15 +1992,15 @@ class AutomationStudio(tk.Tk):
 
     def run_lobby_actions(self):
         if not self.lobby_actions:
-            self.log("Lobby detected but no lobby actions recorded")
+            self.log("Lobby/open shop image detected but no open shop actions recorded")
             return
-        self.log(f"Running {len(self.lobby_actions)} lobby action(s)")
-        self.run_action_sequence(self.lobby_actions, "Lobby")
+        self.log(f"Running {len(self.lobby_actions)} open shop action(s)")
+        self.run_action_sequence(self.lobby_actions, "Open shop")
 
     def run_lobby_if_visible(self):
         if not self.is_lobby_visible():
             return False
-        self.log("Lobby image found")
+        self.log("Lobby/open shop image found")
         self.run_lobby_actions()
         return True
 
@@ -1615,6 +2075,12 @@ class AutomationStudio(tk.Tk):
                 if self.sync_enabled.get() and (current_loop == 1 or self.sync_before_each_loop.get()):
                     self.wait_for_ready()
                     planned_at = time.perf_counter() - self.read_float(self.sync_start_offset, 0.0, 0)
+                    if self.stop_event.is_set():
+                        break
+                if self.gemini_enabled.get() and (current_loop == 1 or self.gemini_check_each_action.get()):
+                    if not self.wait_for_gemini_card_screen():
+                        break
+                    planned_at = time.perf_counter()
                     if self.stop_event.is_set():
                         break
                 actions = list(self.actions)

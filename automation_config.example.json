@@ -44,6 +44,14 @@
     "max_attempts": 20,
     "wait_after_reroll_seconds": 0.8
   },
+  "gemini_solver": {
+    "enabled": false,
+    "api_key": "",
+    "model": "gemini-3.5-flash",
+    "check_before_each_action": true,
+    "cooldown_seconds": 2.0,
+    "min_confidence": 0.65
+  },
   "runner": {
     "loop_count": 0,
     "default_delay": 0.25,
