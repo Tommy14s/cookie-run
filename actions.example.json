@@ -1,0 +1,41 @@
+[
+  {
+    "type": "tap",
+    "x": 520,
+    "y": 810,
+    "delay": 0.35,
+    "radius": 24,
+    "hold_ms": 0,
+    "miss_pct": 0,
+    "lag_pct": 0,
+    "lag_min": 0,
+    "lag_max": 0,
+    "note": "jump"
+  },
+  {
+    "type": "tap",
+    "x": 680,
+    "y": 810,
+    "delay": 0.5,
+    "radius": 0,
+    "hold_ms": 450,
+    "miss_pct": 50,
+    "lag_pct": 0,
+    "lag_min": 0,
+    "lag_max": 0,
+    "note": "slide"
+  },
+  {
+    "type": "tap",
+    "x": 520,
+    "y": 810,
+    "delay": 0.35,
+    "radius": 0,
+    "hold_ms": 0,
+    "miss_pct": 0,
+    "lag_pct": 20,
+    "lag_min": 0.8,
+    "lag_max": 2.0,
+    "note": "example tap"
+  }
+]

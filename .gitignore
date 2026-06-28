@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+actions.json
+lobby_actions.json
+item_reroll_actions.json
+item_start_actions.json
+automation_config.json
+popup_x.png
+lobby.png
+ready.png
+target_item.png

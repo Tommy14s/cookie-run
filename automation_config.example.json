@@ -1,0 +1,57 @@
+{
+  "adb_path": "adb",
+  "device_serial": "",
+  "window_title": "LDPlayer",
+  "calibration": {
+    "screen_left": 100,
+    "screen_top": 100,
+    "screen_right": 900,
+    "screen_bottom": 1700,
+    "device_width": 720,
+    "device_height": 1280
+  },
+  "popup": {
+    "enabled": false,
+    "template_path": "popup_x.png",
+    "threshold": 0.84,
+    "close_x": 0,
+    "close_y": 0,
+    "check_before_each_action": true,
+    "cooldown_seconds": 0.6
+  },
+  "sync": {
+    "enabled": false,
+    "template_path": "ready.png",
+    "threshold": 0.84,
+    "timeout_seconds": 30.0,
+    "start_delay_seconds": 0.0,
+    "start_offset_seconds": 0.0,
+    "poll_interval_seconds": 0.1,
+    "before_each_loop": true
+  },
+  "lobby": {
+    "enabled": false,
+    "template_path": "lobby.png",
+    "threshold": 0.84,
+    "run_before_each_loop": true
+  },
+  "item_gate": {
+    "enabled": false,
+    "template_path": "target_item.png",
+    "threshold": 0.84,
+    "target_button_x": 0,
+    "target_button_y": 0,
+    "max_attempts": 20,
+    "wait_after_reroll_seconds": 0.8
+  },
+  "runner": {
+    "loop_count": 0,
+    "default_delay": 0.25,
+    "record_radius": 24,
+    "right_hold_ms": 450,
+    "delay_spike_enabled": false,
+    "delay_spike_chance": 0.05,
+    "delay_spike_min": 0.8,
+    "delay_spike_max": 2.0
+  }
+}
