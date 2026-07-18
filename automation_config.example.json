@@ -16,7 +16,10 @@
     "threshold": 0.84,
     "close_x": 0,
     "close_y": 0,
-    "check_before_each_action": true,
+    "check_before_each_action": false,
+    "post_run_enabled": true,
+    "post_run_wait_seconds": 0.6,
+    "post_run_max_passes": 5,
     "cooldown_seconds": 0.6
   },
   "sync": {
@@ -41,8 +44,68 @@
     "threshold": 0.84,
     "target_button_x": 0,
     "target_button_y": 0,
+    "target_button_radius": 0,
     "max_attempts": 20,
     "wait_after_reroll_seconds": 0.8
+  },
+  "game_flow": {
+    "enabled": false,
+    "radius": 0,
+    "test_error_pct": 0.0,
+    "ready_enabled": false,
+    "ready_template_path": "game_ready.png",
+    "ready_threshold": 0.84,
+    "ready_timeout_seconds": 30.0,
+    "ready_poll_interval_seconds": 0.03,
+    "start_delay_seconds": 0.0,
+    "extra_delay_seconds": 0.0,
+    "timeline_enabled": true,
+    "input_offset_ms": 0,
+    "late_skip_ms": 0
+  },
+  "live_overlay": {
+    "enabled": false,
+    "tap_show_ms": 320
+  },
+  "finish": {
+    "enabled": false,
+    "template_path": "finish.png",
+    "threshold": 0.84,
+    "button_x": 0,
+    "button_y": 0,
+    "button_radius": 0
+  },
+  "mystery_box": {
+    "enabled": false,
+    "template_path": "mystery_box.png",
+    "threshold": 0.84,
+    "button_x": 0,
+    "button_y": 0,
+    "button_radius": 0
+  },
+  "odd_cards": {
+    "enabled": false,
+    "trigger_template_path": "odd_cards.png",
+    "threshold": 0.84,
+    "max_attempts": 10,
+    "cols": 3,
+    "rows": 2,
+    "area_x1": 0,
+    "area_y1": 0,
+    "area_x2": 0,
+    "area_y2": 0,
+    "click_gap_seconds": 0.6,
+    "tap_hold_ms": 120,
+    "change_threshold": 0.08,
+    "fallback_score": 0.35,
+    "round_wait_seconds": 0.8
+  },
+  "process_names": {
+    "lobby": "Lobby",
+    "item": "Item",
+    "game": "Game",
+    "finish": "Finish",
+    "mystery_box": "Mystery Box"
   },
   "runner": {
     "loop_count": 0,
@@ -53,5 +116,11 @@
     "delay_spike_chance": 0.05,
     "delay_spike_min": 0.8,
     "delay_spike_max": 2.0
+  },
+  "cycle": {
+    "poll_seconds": 1.0,
+    "game_timeout_seconds": 600.0,
+    "target_timeout_seconds": 120.0,
+    "target_confirm_count": 2
   }
 }

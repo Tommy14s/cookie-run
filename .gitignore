@@ -4,8 +4,17 @@ actions.json
 lobby_actions.json
 item_reroll_actions.json
 item_start_actions.json
+game_actions.json
+finish_actions.json
+mystery_box_actions.json
+popup_rules.json
+automation_sets.json
 automation_config.json
+automation_debug.log
+debug_item_target_found.png
 popup_x.png
 lobby.png
 ready.png
 target_item.png
+finish.png
+mystery_box.png
